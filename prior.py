@@ -4,7 +4,7 @@ import torch.nn.functional as F
 import numpy as np
 
 
-# 不对称卷积模块 (1×k then k×1)
+
 class AsymmetricConvBlock(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size, dilation=1):
         super().__init__()
@@ -30,7 +30,7 @@ class AsymmetricConvBlock(nn.Module):
             groups=in_channels,
             bias=False
         )
-        # pointwise 1×1 to mix channels (可选)
+
         self.pointwise = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
         self.bn = nn.BatchNorm2d(out_channels)
 
@@ -38,27 +38,24 @@ class AsymmetricConvBlock(nn.Module):
         x = self.conv1(x)
         x = self.conv2(x)
         x = self.pointwise(x)
-        x = F.relu6(self.bn(x))  # ReLU6 激活
+        x = F.relu6(self.bn(x))  
         return x
 
 
-# 主模块：多尺度不对称卷积 + 空洞卷积 + 平均融合
 class EEG_AsymCNN_Attention(nn.Module):
     def __init__(self, in_channels=5, base_channels=8, kernel_sizes=[3, 5, 7, 9, 11], dilations=[1, 2, 3, 4, 5]):
         super().__init__()
-        # 多尺度大核不对称卷积分支 (MLKADC)
         self.mlkadc = nn.ModuleList([
             AsymmetricConvBlock(in_channels, base_channels, k, dilation=1)
             for k in kernel_sizes
         ])
 
-        # 多尺度空洞不对称卷积分支 (MADDC)
         self.maddc = nn.ModuleList([
             AsymmetricConvBlock(in_channels, base_channels, k, dilation=d)
             for k, d in zip(kernel_sizes, dilations)
         ])
 
-        # 融合后的注意力模块 (SE-like)
+
         self.attention = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
             nn.Conv2d(base_channels, base_channels // 2, 1),
@@ -68,29 +65,24 @@ class EEG_AsymCNN_Attention(nn.Module):
         )
 
     def forward(self, x):
-        # 多尺度卷积提取
+
         feats_mlkadc = [f(x) for f in self.mlkadc]
         feats_maddc = [f(x) for f in self.maddc]
 
-        # 平均融合 (AFP)
+
         sum_all = sum(feats_mlkadc + feats_maddc)
         out = sum_all / (len(feats_mlkadc) + len(feats_maddc))
 
-        # 注意力加权
+
         w = self.attention(out)
         out = out * w
         return out
 
 
-# ---------------------------
-# 1. 正交性损失
-# ---------------------------
+
 def cal_orthogonal_loss(matrix, eps=1e-8):
-    """
-    计算基向量正交性损失
-    matrix: [n_basis, dim]
-    """
-    m = F.normalize(matrix, p=2, dim=1)  # L2归一化
+
+    m = F.normalize(matrix, p=2, dim=1) 
     gram = torch.matmul(m, m.t())
     eye = torch.eye(gram.size(0), device=gram.device)
     off_diag = gram - eye
@@ -98,9 +90,7 @@ def cal_orthogonal_loss(matrix, eps=1e-8):
     return loss
 
 
-# ---------------------------
-# 2. 可学习非线性增强
-# ---------------------------
+
 class NonLinearAmplification(nn.Module):
     def __init__(self, alpha0=1.5, delta_alpha_init=0.0, beta_init=0.0,
                  alpha_min=0.2, alpha_max=4.0, beta_min=-0.1, beta_max=0.5):
@@ -126,9 +116,7 @@ class NonLinearAmplification(nn.Module):
         return x_enh
 
 
-# ---------------------------
-# 3. 残差调亮模块
-# ---------------------------
+
 class ResidualHighlight(nn.Module):
     def __init__(self, channels):
         super().__init__()
@@ -137,16 +125,13 @@ class ResidualHighlight(nn.Module):
         nn.init.zeros_(self.dw.weight)
         nn.init.zeros_(self.pw.weight)
         nn.init.zeros_(self.pw.bias)
-        self.gamma = nn.Parameter(torch.zeros(1))  # 残差强度可学习
+        self.gamma = nn.Parameter(torch.zeros(1))  
 
     def forward(self, x):
         res = torch.sigmoid(self.pw(self.dw(x))) * self.gamma
         return x + res
 
 
-# ---------------------------
-# 5. FiLM / Adapter模块
-# ---------------------------
 class FiLMAdapter(nn.Module):
     def __init__(self, out_channels, n_basis=4, prior_dim=16):
         super().__init__()
@@ -165,15 +150,10 @@ class FiLMAdapter(nn.Module):
         gamma = (w @ self.base_gamma).unsqueeze(-1)
         beta = (w @ self.base_beta).unsqueeze(-1)
         out = x * (1 + gamma) + beta
-        # print('out:', out.shape)
-        # 正交损失
         orth_loss = cal_orthogonal_loss(self.base_beta) + cal_orthogonal_loss(self.base_gamma)
         return out, orth_loss
 
 
-# ---------------------------
-# 6. 先验分支
-# ---------------------------
 class PriorBranch(nn.Module):
     def __init__(self, in_channels=5, out_channels_main=30, n_basis=16, prior_dim=32):
         super().__init__()
@@ -217,47 +197,3 @@ class PriorBranch(nn.Module):
         # print('out:', out.shape)
         return combined, orth_loss
 
-
-# ---------------------------
-# 8. 测试
-# ---------------------------
-if __name__ == "__main__":
-    # 假设输入频段数为5，主网络特征通道数为30
-    prior_branch = PriorBranch(
-        in_channels=5,
-        out_channels_main=30,
-        n_basis=8,
-        prior_dim=16
-    )
-    # 示例数据
-    B = 24
-    in_channels = 5
-    H = W = 52
-    out_channels_main = 30
-    data_path = "/home/asus/AB/PRED_CT/train/train_data/6141_asymmetry.npy"
-    data1 = np.load(data_path)  # shape: (24, 5, 52, 52)
-    print("Data shape:", data1.shape)
-
-    eeg_asymmetry = torch.from_numpy(data1).float()  # shape: (24, 5, 52, 52)
-
-    main_features = torch.rand(B, out_channels_main, 10)  # 主网络特征
-    # 前向
-    out_features, orth_loss = prior_branch(eeg_asymmetry, main_features)
-    print("输出特征 shape:", out_features.shape)
-    print("正交损失:", orth_loss.item())
-
-
-    def count_all_params(model):
-        total_params = 0
-        trainable_params = 0
-        for name, param in model.named_parameters():
-            n = param.numel()
-            total_params += n
-            if param.requires_grad:
-                trainable_params += n
-            print(f"{name}: {n} params, trainable={param.requires_grad}")
-        print(f"Total: {total_params}, Trainable: {trainable_params}")
-
-
-    count_all_params(prior_branch)
-    # print("Output shape:", output.shape)  # (batch, num_classes)
